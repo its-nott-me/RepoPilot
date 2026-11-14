@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="RepoPilot — Agentic Codebase Investigation Platform combining Code-Aware RAG, MCP Tools, and Structured Agent Loops.">
+    <title>RepoPilot — Agentic Codebase Investigation Dashboard</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <!-- ═══════════════════ Top Navigation Bar ═══════════════════ -->
+    <header id="topbar">
+        <div class="topbar-left">
+            <div class="logo">
+                <span class="logo-icon">◆</span>
+                <span class="logo-text">RepoPilot</span>
+            </div>
+            <span class="topbar-divider"></span>
+            <span class="topbar-subtitle">Agentic Codebase Investigation Platform</span>
+        </div>
+        <div class="topbar-right">
+            <div class="repo-badge" id="repo-badge">
+                <span class="badge-dot"></span>
+                <span id="repo-name">Loading...</span>
+            </div>
+            <div class="provider-badge" id="provider-badge">
+                <span id="provider-name">—</span>
+            </div>
+        </div>
+    </header>
+
+    <!-- ═══════════════════ Main 3-Pane Layout ═══════════════════ -->
+    <main id="app-layout">
+        <!-- ──────────── Left Sidebar: Explorer & State ──────────── -->
+        <aside id="sidebar" class="pane">
+            <div class="pane-header">
+                <span class="pane-icon">📁</span>
+                <span class="pane-title">Explorer & State</span>
+            </div>
+
+            <!-- Repository Tree -->
+            <section class="sidebar-section" id="tree-section">
+                <h3 class="section-heading">
+                    <span>Repository Tree</span>
+                    <button class="btn-icon" id="btn-refresh-tree" title="Refresh tree">⟳</button>
+                </h3>
+                <div class="tree-search-box">
+                    <input type="text" id="tree-search" placeholder="Filter files..." autocomplete="off" />
+                </div>
+                <div id="file-tree" class="file-tree">
+                    <div class="tree-loading">Loading tree...</div>
+                </div>
+            </section>
+
+            <!-- Hypotheses -->
+            <section class="sidebar-section" id="hypotheses-section">
+                <h3 class="section-heading">
+                    <span>🎯 Hypotheses</span>
+                    <span class="badge-count" id="hypo-count">0</span>
+                </h3>
+                <div id="hypotheses-list" class="hypothesis-list">
+                    <div class="empty-state">No hypotheses yet</div>
+                </div>
+            </section>
+
+            <!-- Evidence Ledger -->
+            <section class="sidebar-section" id="evidence-section">
+                <h3 class="section-heading">
+                    <span>📋 Evidence Ledger</span>
+                    <span class="badge-count" id="evidence-count">0</span>
+                </h3>
+                <div id="evidence-list" class="evidence-list">
+                    <div class="empty-state">No evidence collected</div>
+                </div>
+            </section>
+        </aside>
+
+        <!-- ──────────── Center: Investigation Chat ──────────── -->
+        <section id="chat-pane" class="pane">
+            <div class="pane-header">
+                <span class="pane-icon">💬</span>
+                <span class="pane-title">Investigation Chat</span>
+                <div class="chat-header-actions">
+                    <div class="iteration-badge" id="iteration-badge" style="display:none;">
+                        <span class="pulse-dot"></span>
+                        <span id="iteration-text">Iteration 0</span>
+                        <button id="btn-stop-chat" class="btn-stop" title="Stop investigation">⏹ Stop</button>
+                    </div>
+                    <button id="btn-export-report" class="btn-header-action" title="Export Investigation Report">
+                        <span>📥</span> Export
+                    </button>
+                    <button id="btn-new-chat" class="btn-header-action" title="Start New Investigation Session">
+                        <span>✨</span> Clear
+                    </button>
+                </div>
+            </div>
+
+            <div id="chat-messages" class="chat-messages">
+                <!-- Welcome message -->
+                <div class="message system-message">
+                    <div class="message-avatar">◆</div>
+                    <div class="message-content">
+                        <div class="message-header">
+                            <span class="message-sender">RepoPilot</span>
+                        </div>
+                        <p>Welcome! Ask me any question about the repository — I'll investigate using code search, file inspection, git history, and test execution. Supports multi-turn follow-ups and commands like <code>/help</code>, <code>/evidence</code>, <code>/hypo</code>, <code>/state</code>, and <code>/clear</code>.</p>
+                        <div class="demo-prompts">
+                            <button class="demo-prompt-btn" data-question="Trace how user authentication is handled">
+                                🔍 Trace authentication flow
+                            </button>
+                            <button class="demo-prompt-btn" data-question="Why is testLoginWithExpiredToken failing?">
+                                🐛 Debug failing test
+                            </button>
+                            <button class="demo-prompt-btn" data-question="What changed in authentication between v1.0.0 and v1.1.0?">
+                                📊 Analyze release changes
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Follow-up Suggestion Chips Container -->
+            <div id="followup-container" class="followup-container" style="display:none;"></div>
+
+            <!-- Chat Input -->
+            <div id="chat-input-area" class="chat-input-area">
+                <div class="input-wrapper">
+                    <textarea id="chat-input" placeholder="Ask a question or type /help, /evidence, /hypo, /state, /clear..." rows="1"></textarea>
+                    <button id="btn-send" class="btn-send" title="Send message (Enter)">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                            <path d="M22 2L11 13"></path>
+                            <path d="M22 2L15 22L11 13L2 9L22 2Z"></path>
+                        </svg>
+                    </button>
+                </div>
+            </div>
+        </section>
+
+        <!-- ──────────── Right Panel: Evidence Inspector ──────────── -->
+        <aside id="inspector" class="pane">
+            <div class="pane-header">
+                <span class="pane-icon">🔎</span>
+                <span class="pane-title">Evidence Inspector</span>
+                <div class="inspector-header-right">
+                    <span id="inspector-badge" class="inspector-badge" style="display:none;"></span>
+                    <button class="btn-icon" id="btn-copy-inspector" title="Copy content" style="display:none;">📋</button>
+                    <button class="btn-icon" id="btn-close-inspector" title="Close inspector" style="display:none;">✕</button>
+                </div>
+            </div>
+            <div id="inspector-content" class="inspector-content">
+                <div class="inspector-placeholder">
+                    <div class="placeholder-icon">📄</div>
+                    <p>Click on evidence items, citations, or file links to inspect source code, git diffs, and test results here.</p>
+                </div>
+            </div>
+        </aside>
+    </main>
+
+    <script src="/static/app.js"></script>
+</body>
+</html>
