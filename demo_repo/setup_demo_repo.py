@@ -39,6 +39,12 @@ def create_demo_repository(target_dir: str = "fixtures/demo_repo") -> Path:
     run_git(["config", "user.name", "RepoPilot Author"])
     run_git(["config", "user.email", "author@repopilot.local"])
 
+    # Generated repositories have their own Git boundary and ignore rules.
+    (repo_path / ".gitignore").write_text(
+        ".repopilot_index.db\n.repopilot_index.db-*\n__pycache__/\n*.py[cod]\n.pytest_cache/\n",
+        encoding="utf-8",
+    )
+
     # 2. Commit 1: Initial v1.0.0 release
     auth_dir = repo_path / "auth"
     tests_dir = repo_path / "tests"

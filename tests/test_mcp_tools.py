@@ -10,8 +10,8 @@ import pytest
 
 
 @pytest.fixture(scope="module")
-def demo_fixture():
-    p = create_demo_repository("fixtures/test_mcp_repo")
+def demo_fixture(tmp_path_factory):
+    p = create_demo_repository(str(tmp_path_factory.mktemp("git") / "test_mcp_repo"))
     manager = IndexManager(str(p))
     manager.index_repository(force=True)
     return p
@@ -68,6 +68,20 @@ def test_execution_tools(demo_fixture):
 
     cmd_reject_chain = executor.execute("run_command", {"command": "pytest && ls", "category": "test"})
     assert cmd_reject_chain["status"] == "REJECTED"
+
+
+def test_generated_artifacts_are_ignored(demo_fixture):
+    import subprocess
+
+    artifacts = [
+        ".repopilot_index.db", ".repopilot_index.db-wal", ".repopilot_index.db-shm",
+        "auth/__pycache__/handler.pyc", "tests/test_auth.pyc", ".pytest_cache/v/cache/nodeids",
+    ]
+    ignored = subprocess.check_output(
+        ["git", "check-ignore", "--", *artifacts], cwd=demo_fixture, text=True
+    )
+    assert set(ignored.splitlines()) == set(artifacts)
+    assert not subprocess.check_output(["git", "status", "--porcelain"], cwd=demo_fixture)
 
 
 def test_path_traversal_protection(demo_fixture):

@@ -13,8 +13,8 @@ from repopilot.agent.llm_client import DeterministicMockProvider
 
 
 @pytest.fixture(scope="module")
-def initialized_repo():
-    p = create_demo_repository("fixtures/test_e2e_repo")
+def initialized_repo(tmp_path_factory):
+    p = create_demo_repository(str(tmp_path_factory.mktemp("git") / "test_e2e_repo"))
     manager = IndexManager(str(p))
     manager.index_repository(force=True)
     return p

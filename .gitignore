@@ -54,3 +54,11 @@ temp/
 
 # Docker local state
 docker-volumes/
+
+# Generated Git repositories (the generator lives in demo_repo/)
+/fixtures/demo_repo/
+/fixtures/debug_repo/
+/fixtures/test_*_repo/
+.repopilot_index.db-*
+
+notes_to_developer.txt

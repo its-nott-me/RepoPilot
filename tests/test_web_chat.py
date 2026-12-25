@@ -10,8 +10,8 @@ from repopilot.web.app import create_app
 
 
 @pytest.fixture(scope="module")
-def web_client():
-    repo_dir = create_demo_repository("fixtures/test_web_chat_repo")
+def web_client(tmp_path_factory):
+    repo_dir = create_demo_repository(str(tmp_path_factory.mktemp("git") / "test_web_chat_repo"))
     IndexManager(str(repo_dir)).index_repository(force=True)
     app = create_app(str(repo_dir), model="mock")
     return TestClient(app)

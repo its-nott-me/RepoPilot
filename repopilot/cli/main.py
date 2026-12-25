@@ -165,7 +165,9 @@ def demo_run_cmd(
             raise typer.Exit(code=1)
         console.print("[yellow]Demo repository not found. Initializing...[/]")
         create_demo_repository(str(demo_dir))
-        IndexManager(str(demo_dir)).index_repository(force=True)
+
+    # A generated repository can outlive its local SQLite index.
+    IndexManager(str(demo_dir)).index_repository()
 
     scenarios = {
         1: "Trace a request from /login to JWT generation.",
