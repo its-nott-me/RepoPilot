@@ -59,7 +59,7 @@ class IndexManager:
         for file_path in self.scanner.scan_files():
             files_scanned += 1
             rel_path = str(file_path.relative_to(self.repo_path)).replace("\\", "/")
-            curr_hash = get_file_content_hash(file_path)
+            curr_hash = f"{self.embedding_gen.model_id}:{get_file_content_hash(file_path)}"
 
             if not force:
                 saved_hash = self.store.get_file_hash(rel_path)
@@ -73,7 +73,6 @@ class IndexManager:
                 continue
 
             symbols = self.parser.parse_file(rel_path, content)
-            self.store.save_symbols(symbols, curr_hash)
             symbols_indexed += len(symbols)
 
             # Generate chunks from symbols
@@ -81,11 +80,14 @@ class IndexManager:
             if chunks:
                 texts = [f"{c.symbol_name or ''}\n{c.content}" for c in chunks]
                 embeddings = self.embedding_gen.generate_embeddings(texts)
-                for chunk, emb in zip(chunks, embeddings):
+                for chunk, emb in zip(chunks, embeddings, strict=True):
+                    chunk.metadata["embedding_model"] = self.embedding_gen.model_id
                     chunk.embedding = emb
                 self.store.save_chunks(chunks)
                 chunks_indexed += len(chunks)
 
+            # Publish the skip marker only after embeddings and chunks were saved.
+            self.store.save_symbols(symbols, curr_hash)
             files_indexed += 1
 
         return {

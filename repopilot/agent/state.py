@@ -74,9 +74,16 @@ class InvestigationState(BaseModel):
     tests_run: List[str] = Field(default_factory=list)
     open_questions: List[str] = Field(default_factory=list)
     next_action: str = "retrieve"
-    status: str = "investigating"  # "investigating" | "completed" | "budget_exceeded"
+    status: str = "investigating"
+    stop_reason: Optional[str] = None
+    stalled_steps: int = 0
+    prior_evidence_count: int = 0
     iteration_count: int = 0
     total_execution_time_sec: float = 0.0
+
+    @property
+    def current_evidence(self) -> List[EvidenceItem]:
+        return self.evidence[self.prior_evidence_count:]
 
     def add_evidence(
         self,
@@ -94,7 +101,9 @@ class InvestigationState(BaseModel):
         exhaustive: bool = False,
     ) -> str:
         """Register a new evidence item and return its unique ID."""
-        eid = f"E{len(self.evidence) + 1}"
+        # Carried evidence can have gaps where unverified candidates were dropped.
+        last = max((int(e.id[1:]) for e in self.evidence if e.id[1:].isdigit()), default=0)
+        eid = f"E{last + 1}"
         item = EvidenceItem(
             id=eid,
             type=evidence_type,
@@ -107,6 +116,7 @@ class InvestigationState(BaseModel):
             query=query,
             scope=scope,
             match_count=match_count,
+            exhaustive=exhaustive,
             verified=verified,
         )
         self.evidence.append(item)

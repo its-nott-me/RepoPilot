@@ -124,14 +124,14 @@ class GeminiClient(BaseLLMClient):
     def endpoint(self) -> str:
         return (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self.model}:generateContent?key={self.api_key}"
+            f"{self.model}:generateContent"
         )
 
     def call(self, system_prompt: str, user_prompt: str) -> Dict[str, Any]:
         if not self.api_key:
             raise ValueError("GEMINI_API_KEY is not set. Get a free key at https://aistudio.google.com")
 
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", "x-goog-api-key": self.api_key}
         payload = {
             "system_instruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"parts": [{"text": user_prompt}]}],
@@ -213,10 +213,40 @@ class DeterministicMockProvider(BaseLLMClient):
     def __init__(self):
         self.step = 0
 
+    @staticmethod
+    def is_demo(question, root):
+        # The scripted answers are specific to the generated authentication fixture.
+        return (all((root / p).is_file() for p in ("auth/token.py", "auth/handler.py", "tests/test_auth.py"))
+                and any(key in question.lower() for key in ("/login", "jwt", "testloginwithexpiredtoken", "v1.0.0")))
+
+    @staticmethod
+    def source_step(state):
+        """For non-demo repositories, provide bounded extractive evidence only."""
+        from repopilot.agent.state import EvidenceType
+
+        reads = [t.arguments.get("path") for t in state.tools_used if t.tool_name == "read_file"]
+        if len(reads) >= 3:
+            return None
+        candidates = [(e.path, e.start_line, e.end_line) for e in state.current_evidence
+                      if e.type == EvidenceType.RAG and e.path]
+        for item in state.current_evidence:
+            if item.type != EvidenceType.SEARCH:
+                continue
+            matches = json.loads(item.content_snippet)
+            candidates = [(m["file_path"], max(1, m["line"] - 3), m["line"] + 6) for m in matches]
+            break
+        for path, start, end in candidates:
+            if path in reads:
+                continue
+            return {"action": "read", "tool_name": "read_file",
+                    "tool_arguments": {"path": path, "start_line": start or 1, "end_line": end},
+                    "missing_information": f"Verify relevant code in {path}."}
+        return None
+
     def call(self, system_prompt: str, user_prompt: str) -> Dict[str, Any]:
         prompt_lower = user_prompt.lower()
-        lines = user_prompt.splitlines()
-        goal_line = lines[1].lower() if len(lines) > 1 else prompt_lower
+        goal_line = prompt_lower.split("user engineering question:")[-1].strip().splitlines()[0]
+        verified = prompt_lower.split("verified evidence:")[-1].split("findings:")[0]
         self.step += 1
 
         # Scenario 2: Failing test (check testLoginWithExpiredToken)
@@ -232,57 +262,20 @@ class DeterministicMockProvider(BaseLLMClient):
                     "hypothesis_update": None,
                     "is_final": False,
                 }
-            elif "action: inspect_git" not in prompt_lower:
-                return {
-                    "thought": "Test reproduced and confirmed FAIL. Checking git log to see recent changes to auth token logic.",
-                    "action": "inspect_git",
-                    "tool_name": "git_log",
-                    "tool_arguments": {"limit": 5},
-                    "justification": "Check recent commits that might have changed token expiration behavior",
-                    "new_finding": {"claim": "testLoginWithExpiredToken fails on current HEAD", "evidence_ids": ["E1"]},
-                    "hypothesis_update": {
-                        "id": "H1",
-                        "description": "A recent commit modified token expiry duration causing expiration calculation failure",
-                        "status": "open",
-                        "supporting": ["E1"],
-                        "contradicting": []
-                    },
-                    "is_final": False,
-                }
-            elif "tool: git_diff" not in prompt_lower:
-                return {
-                    "thought": "Commit found changing token parameters. Inspecting exact git diff for HEAD.",
-                    "action": "inspect_git",
-                    "tool_name": "git_diff",
-                    "tool_arguments": {"commit": "HEAD"},
-                    "justification": "Inspect diff of commit changing token expiry",
-                    "new_finding": None,
-                    "hypothesis_update": None,
-                    "is_final": False,
-                }
-            else:
-                return {
-                    "thought": "Diff confirms token expiry was altered from 86400 to 900 seconds. Root cause identified.",
-                    "action": "finish",
-                    "tool_name": None,
-                    "tool_arguments": {},
-                    "justification": "Root cause reproduced and verified by git diff and test failure.",
-                    "new_finding": {"claim": "Token expiry changed from 86400 (24 hours) to 900 (15 minutes) causing test expiration mismatch", "evidence_ids": ["E1", "E2"]},
-                    "hypothesis_update": {
-                        "id": "H1",
-                        "description": "Token expiry duration was reduced in the latest commit",
-                        "status": "supported",
-                        "supporting": ["E1", "E2"],
-                        "contradicting": []
-                    },
-                    "is_final": True,
-                    "final_response": {
-                        "conclusion": "The test testLoginWithExpiredToken fails because token expiration was reduced from 24 hours (86400s) to 15 minutes (900s) in the latest commit, invalidating the test's expected expiry window.",
-                        "investigation": "Reproduced test failure via run_test, inspected commit history with git_log, examined the unified git diff with git_diff, and correlated the configuration delta with the test assertion.",
-                        "evidence": "- tests/test_auth.py::testLoginWithExpiredToken (FAIL)\n- git diff HEAD (DEFAULT_TOKEN_EXPIRY changed from 86400 to 900)\n- auth/token.py:8-14",
-                        "uncertainty": "None. Failure reproduced and root cause confirmed by git diff.",
-                    },
-                }
+            for path in ("tests/test_auth.py", "auth/token.py"):
+                if f"(source): {path}" not in verified:
+                    return {"action": "read", "tool_name": "read_file",
+                            "tool_arguments": {"path": path},
+                            "missing_information": "Compare the failing assertion with the implemented default."}
+            return {
+                "action": "finish",
+                "final_response": {
+                    "conclusion": "testLoginWithExpiredToken expects at least 1800 seconds but the default expiration is 900 seconds.",
+                    "investigation": "Compared the assertion and the token implementation.",
+                    "evidence": "tests/test_auth.py::testLoginWithExpiredToken and auth/token.py DEFAULT_TOKEN_EXPIRY",
+                    "uncertainty": "The intended expiration policy needs confirmation.",
+                },
+            }
 
         # Scenario 3: What changed in authentication between releases
         elif "what changed" in goal_line or "release" in goal_line or "v1.0.0" in goal_line:
@@ -320,15 +313,15 @@ class DeterministicMockProvider(BaseLLMClient):
                     "is_final": True,
                     "final_response": {
                         "conclusion": "Between v1.0.0 and v1.1.0, authentication was upgraded from symmetric HS256 to asymmetric RS256 signing, token expiration was hardened from 24h to 15m, and a refresh token endpoint was introduced.",
-                        "investigation": "Generated Git diff across tags v1.0.0..v1.1.0, analyzed affected symbols in auth/token.py and auth/handler.py, and verified corresponding security test coverage.",
-                        "evidence": "- git diff v1.0.0..v1.1.0\n- auth/token.py:10-28\n- auth/handler.py:30-45",
+                        "investigation": "Compared the Git diff across v1.0.0..v1.1.0 and inspected auth/token.py.",
+                        "evidence": "- git diff v1.0.0..v1.1.0\n- auth/token.py:10-28",
                         "uncertainty": "None. Diff between release tags completely inspected.",
                     },
                 }
 
         # Scenario 1: Trace /login to JWT generation
         elif "trace" in goal_line or "/login" in goal_line or "jwt" in goal_line:
-            if "auth/handler.py" not in prompt_lower:
+            if "(source): auth/handler.py" not in verified:
                 return {
                     "thought": "Retrieved candidate chunk for login_handler. Following RAG Verification Rule: must inspect exact lines via read_file.",
                     "action": "read",
@@ -339,13 +332,13 @@ class DeterministicMockProvider(BaseLLMClient):
                     "hypothesis_update": None,
                     "is_final": False,
                 }
-            elif "auth/token.py" not in prompt_lower:
+            elif "(source): auth/token.py" not in verified:
                 return {
                     "thought": "login_handler calls generate_jwt_token in auth/token.py. Reading auth/token.py to inspect token generation.",
                     "action": "read",
                     "tool_name": "read_file",
                     "tool_arguments": {"path": "auth/token.py", "start_line": 1, "end_line": 35},
-                    "justification": "Inspect exact token generation logic",
+                    "missing_information": "Verify the callee implementation",
                     "new_finding": {"claim": "login_handler invokes generate_jwt_token in auth/token.py", "evidence_ids": ["E2"]},
                     "hypothesis_update": None,
                     "is_final": False,

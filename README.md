@@ -225,7 +225,11 @@ The decision policy currently protects against:
 - unverified findings,
 - excessive iterations and tool calls.
 
-The agent is designed to fail conservatively when it cannot establish sufficient evidence.
+The controller checks evidence after each action. An exact function or class definition can answer a location question immediately. For broader questions, once minimum coverage is met, the model must name a specific missing fact before it can request another tool.
+
+Soft targets range from 3 calls for a definition lookup to 12 for debugging. After repeated unproductive steps the controller prompts a strategy change, then stops after four consecutive stalls. Repeated retrieval hits, covered line ranges, and rejected actions count toward that limit. The configured hard budgets still apply. If the last permitted tool establishes coverage, the model can return an answer without running another tool.
+
+Results include a `stop_reason`. A `partial` result preserves verified observations and remaining gaps. An `inconclusive` result means the investigation stopped without usable verification. Prior chat turns supply context, but each new answer needs current evidence.
 
 ---
 
@@ -258,6 +262,14 @@ flowchart LR
 ---
 
 ## Quickstart
+
+### Retrieval configuration
+
+RepoPilot tokenizes code identifiers and natural-language questions, checks exact symbol definitions and combines lexical and vector results. Test questions favor test files. Multiple chunks from one file compete for space in the result list. A literal search can recover definitions outside the index. Retrieved previews remain unverified until inspected.
+
+The default embedding is a local 384-dimensional hashed representation. To use neural retrieval, install the optional `neural` dependencies and set `REPOPILOT_EMBEDDING_MODEL` to a locally cached 384-dimensional model such as `sentence-transformers/all-MiniLM-L6-v2`. No weights are downloaded automatically. Run `repopilot index <repository>` after changing models. Indexing checks the model version as well as the file hash. The same setting must be used for retrieval.
+
+Outside the authentication demo, `--model mock` can locate definitions and return verified excerpts. It marks broader explanations as partial. Use a configured language model for synthesized answers.
 
 ### 1. Clone and install
 

@@ -3,9 +3,11 @@ Code inspection MCP tools: search_code, read_file, list_files.
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 from repopilot.retriever.hybrid_retriever import HybridRetriever
+from repopilot.query import SearchQuery, tokens
 from repopilot.indexer.repo_scanner import RepoScanner
 from repopilot.mcp_server.security import validate_safe_path, SecurityError
 
@@ -29,7 +31,26 @@ def search_code(
     )
 
     formatted_candidates = []
+    plan = SearchQuery.parse(query)
+    terms = set(plan.terms)
     for c in results["candidates"]:
+        lines = c.content.splitlines()
+        offset = 0
+        if len(lines) > 5 and c.symbol_name not in plan.identifiers:
+            # Reveal matching code even when it falls deep inside a class.
+            # Prefer a branch or declaration over imports and generic comments.
+            def relevance(i):
+                line = lines[i].strip()
+                score = len(terms.intersection(tokens(line)))
+                if line.startswith(("if ", "elif ", "while ", "def ", "class ", "return ")):
+                    score *= 1.5
+                elif line.startswith(("import ", "from ")):
+                    score *= 0.5
+                return score
+
+            offset = max(range(len(lines)), key=relevance)
+            offset = max(0, offset - 1)
+        preview = "\n".join(lines[offset:])
         formatted_candidates.append({
             "chunk_id": c.chunk_id,
             "file_path": c.file_path,
@@ -38,7 +59,8 @@ def search_code(
             "symbol_type": c.symbol_type.value if c.symbol_type else None,
             "start_line": c.start_line,
             "end_line": c.end_line,
-            "preview": c.content[:300] + ("..." if len(c.content) > 300 else ""),
+            "preview_start_line": c.start_line + offset,
+            "preview": preview[:300] + ("..." if len(preview) > 300 else ""),
         })
 
     return {
@@ -46,6 +68,7 @@ def search_code(
         "scope": path or ".",
         "count": len(formatted_candidates),
         "candidates": formatted_candidates,
+        "related_lines": results.get("related_lines", {}),
         "relationships": results.get("relationships", {}),
 
         # These describe retrieval, NOT exhaustive repository search.
@@ -64,43 +87,47 @@ def search_text(
     Intended for existence/absence questions where top-k retrieval
     is insufficient.
     """
+    if not query.strip():
+        return {"error": "A non-empty search term is required."}
     query_lower = query.lower()
 
-    if path:
-        try:
-            target = validate_safe_path(repo_root, path)
-        except SecurityError as e:
-            return {"error": str(e), "query": query}
+    try:
+        target = validate_safe_path(repo_root, path) if path else repo_root
+    except SecurityError as exc:
+        return {"error": str(exc), "query": query}
+    if not target.exists():
+        return {"error": f"Path '{path}' does not exist.", "query": query}
 
+    skipped = 0
+    scanner = RepoScanner(str(repo_root))
+    ignored = scanner.ignored_dirs
+
+    def on_error(error):
+        nonlocal skipped
+        skipped += 1
+
+    def source_files():
         if target.is_file():
-            files = [target]
-        elif target.is_dir():
-            files = [
-                p for p in target.rglob("*")
-                if p.is_file()
-            ]
-        else:
-            return {
-                "error": f"Path '{path}' does not exist.",
-                "query": query,
-            }
-    else:
-        files = [
-            p for p in repo_root.rglob("*")
-            if p.is_file()
-            and ".git" not in p.parts
-            and "__pycache__" not in p.parts
-        ]
+            yield target
+            return
+        for directory, dirs, files in os.walk(target, onerror=on_error):
+            dirs[:] = [d for d in dirs if d not in ignored]
+            for name in files:
+                candidate = Path(directory) / name
+                if name.startswith(".env") or name.startswith(".repopilot_index.db"):
+                    continue
+                if not candidate.is_symlink() and candidate.is_file():
+                    yield candidate
 
     matches = []
-
-    for file_path in files:
+    for file_path in source_files():
         try:
             text = file_path.read_text(
                 encoding="utf-8",
                 errors="ignore",
             )
         except (OSError, UnicodeError):
+            skipped += 1
             continue
 
         if query_lower not in text.lower():
@@ -124,7 +151,8 @@ def search_text(
         "files_matched": len({
             m["file_path"] for m in matches
         }),
-        "exhaustive": True,
+        "files_skipped": skipped,
+        "exhaustive": skipped == 0,
     }
 
 def read_file(

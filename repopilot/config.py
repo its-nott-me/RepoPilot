@@ -17,6 +17,7 @@ class RepoPilotConfig(BaseModel):
     # Storage settings
     storage_mode: str = Field(default_factory=lambda: os.getenv("REPOPILOT_STORAGE_MODE", "sqlite"))
     sqlite_db_name: str = ".repopilot_index.db"
+    embedding_model: str = Field(default_factory=lambda: os.getenv("REPOPILOT_EMBEDDING_MODEL", "default"))
     
     # Postgres settings
     postgres_host: str = Field(default_factory=lambda: os.getenv("POSTGRES_HOST", "localhost"))

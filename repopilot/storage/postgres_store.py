@@ -8,6 +8,7 @@ import json
 from typing import List, Optional, Any
 from repopilot.parsing.models import CodeSymbol, CodeChunk, SymbolType
 from repopilot.storage.base import BaseCodeStore
+from repopilot.query import SearchQuery
 
 
 class PostgresCodeStore(BaseCodeStore):
@@ -160,10 +161,27 @@ class PostgresCodeStore(BaseCodeStore):
             clauses.append("language = %s")
             params.append(language_filter)
 
-        clauses.append("(content ILIKE %s OR symbol_name ILIKE %s)")
-        params.extend([f"%{query}%", f"%{query}%"])
-        where_sql = f"WHERE {' AND '.join(clauses)}"
-        sql = f"SELECT * FROM chunks {where_sql} LIMIT %s"
+        # Score code-aware query terms rather than requiring a verbatim sentence.
+        terms = list(SearchQuery.parse(query).terms[:32])
+        if not terms or limit <= 0:
+            conn.close()
+            return []
+        params.insert(0, terms)
+        clauses.append("hits.score > 0")
+        where_sql = " AND ".join(clauses)
+        sql = f"""
+            SELECT chunks.* FROM chunks
+            CROSS JOIN LATERAL (
+                SELECT sum(CASE
+                    WHEN lower(chunks.symbol_name) = term THEN 12
+                    WHEN strpos(lower(chunks.symbol_name), term) > 0 THEN 6
+                    WHEN strpos(lower(chunks.file_path), term) > 0 THEN 3
+                    WHEN strpos(lower(chunks.content), term) > 0 THEN 1
+                    ELSE 0 END) AS score
+                FROM unnest(%s::text[]) AS terms(term)
+            ) AS hits
+            WHERE {where_sql} ORDER BY hits.score DESC, chunk_id LIMIT %s
+        """
         params.append(limit)
 
         with conn.cursor(cursor_factory=RealDictCursor) as cur:

@@ -3,9 +3,12 @@ Stateful Agent Orchestrator.
 Coordinates iterative investigation loops, MCP tool calls, evidence ledger,
 and response synthesis.
 """
+
 from __future__ import annotations
 
 import json
+import posixpath
+import re
 import time
 from difflib import get_close_matches
 from pathlib import Path
@@ -19,7 +22,8 @@ from repopilot.agent.state import (
     ToolCallRecord,
 )
 from repopilot.agent.decision_policy import DecisionPolicy
-from repopilot.agent.llm_client import BaseLLMClient, get_llm_client
+from repopilot.agent.llm_client import BaseLLMClient, DeterministicMockProvider, get_llm_client
+from repopilot.query import SearchQuery, tokens
 from repopilot.agent.prompts import SYSTEM_PROMPT
 from repopilot.mcp_server.server import ToolExecutor
 
@@ -68,8 +72,7 @@ class InvestigationOrchestrator:
             status="investigating",
         )
 
-        # Carry forward verified evidence, examined files, and findings from
-        # previous turns.
+        # Preserve prior references for the session, but require fresh support for this turn.
         if session_state:
             prev_s = (
                 session_state
@@ -81,10 +84,7 @@ class InvestigationOrchestrator:
             for ev in prev_s.evidence:
                 if ev.verified:
                     state.evidence.append(ev)
-            for finding in prev_s.findings:
-                state.findings.append(finding)
-            for hypothesis in prev_s.hypotheses:
-                state.hypotheses.append(hypothesis)
+            state.prior_evidence_count = len(state.evidence)
 
         iteration_history: list[str] = []
         final_answer: Optional[Dict[str, Any]] = None
@@ -94,6 +94,11 @@ class InvestigationOrchestrator:
         # these candidates instead of blindly repeating the same search.
         # ------------------------------------------------------------------
         initial_args = {"query": question, "limit": 5}
+        limited, reason = self.policy.check_limits(state)
+        if limited:
+            self._stop(state, reason)
+            return self._result(state, start_time, None)
+        retrieval_start = time.monotonic()
         try:
             initial_search = self.tool_executor.execute("search_code", initial_args)
         except Exception as exc:
@@ -103,9 +108,8 @@ class InvestigationOrchestrator:
                 "error": f"Initial search_code failed: {exc}",
             }
 
-        initial_search = (
-            initial_search if isinstance(initial_search, dict) else {"result": initial_search}
-        )
+        state.total_execution_time_sec += time.monotonic() - retrieval_start
+        initial_search = initial_search if isinstance(initial_search, dict) else {"result": initial_search}
 
         state.tools_used.append(
             ToolCallRecord(
@@ -139,57 +143,77 @@ class InvestigationOrchestrator:
             )
 
         iteration_history.append(
-            "Initial Candidate Retrieval:\n"
-            + json.dumps(initial_search, indent=2, default=str)[:6000]
+            "Initial Candidate Retrieval:\n" + json.dumps(initial_search, indent=2, default=str)[:6000]
         )
 
         # ------------------------------------------------------------------
         # Main investigation loop.
         # ------------------------------------------------------------------
+        literal = self._literal_fallback(question, initial_search)
+        offline = isinstance(self.llm, DeterministicMockProvider) and not self.llm.is_demo(
+            question, self.repo_path
+        )
+        seen_hits = self._hits(initial_search)
+        pursued_gaps = set()
         while state.status == "investigating":
-            state.iteration_count += 1
-
-            is_limit_reached, limit_reason = self.policy.check_limits(state)
-            if is_limit_reached:
-                state.status = "budget_exceeded"
-                state.open_questions.append(
-                    f"Investigation halted: {limit_reason}"
-                )
+            limited, reason = self.policy.check_limits(state)
+            # Reserve one answer-only decision at the tool cap. No further tools
+            # can run, even if the model ignores the synthesis instruction.
+            answer_only = (
+                limited
+                and len(state.tools_used) >= self.policy.max_tool_calls
+                and state.iteration_count < self.policy.max_iterations
+                and self.policy.should_finish(state, question)
+            )
+            # Stop a stalled investigation after four attempts without progress.
+            if (limited and not answer_only) or state.stalled_steps >= 4:
+                self._stop(state, reason or "No new evidence after changing strategy.")
                 break
 
+            state.iteration_count += 1
+            # Every attempt (including invalid actions and refused finishes)
+            # consumes patience. Only new observations restore it.
+            state.stalled_steps += 1
             user_prompt = self._build_user_prompt(
                 state,
                 iteration_history,
                 conversation_history,
             )
 
+            if answer_only:
+                user_prompt += "\nTool budget reached. Return finish now using only verified evidence."
             try:
-                step_data = self._call_llm_with_retry(SYSTEM_PROMPT, user_prompt)
+                if literal and not answer_only:
+                    step_data = {
+                        "action": "retrieve",
+                        "tool_name": "search_text",
+                        "tool_arguments": {"query": literal},
+                        "justification": "Check the exact identifier in source.",
+                    }
+                    literal = None
+                elif offline:
+                    step_data = self.llm.source_step(state)
+                    if step_data is None:
+                        self._stop(
+                            state, "Offline mode can show source evidence but cannot synthesize this answer."
+                        )
+                        break
+                else:
+                    step_data = self._call_llm_with_retry(SYSTEM_PROMPT, user_prompt)
             except Exception as exc:
                 state.open_questions.append(f"LLM generation failed: {exc}")
 
-                # Do not throw away a completed repository investigation just
-                # because final model synthesis/routing hit a transient 429/5xx.
-                can_finish, finish_reason = self.policy.finish_requirements(
-                    state, question
-                )
-                if can_finish:
-                    state.status = "completed"
-                    state.open_questions.append(
-                        "LLM synthesis unavailable; final answer generated from verified repository evidence."
-                    )
-                else:
-                    state.status = "error"
-                    state.open_questions.append(
-                        f"Investigation cannot finish safely yet: {finish_reason}"
-                    )
+                if self._is_transient_llm_error(exc) and not state.files_examined:
+                    self._inspect_candidate(state, initial_search)
+                if state.status != "completed":
+                    self._stop(state, "Provider unavailable.", error=True)
                 break
 
             if not isinstance(step_data, dict):
                 state.open_questions.append(
                     "LLM returned an invalid decision payload; expected a JSON object."
                 )
-                state.status = "error"
+                self._stop(state, "Invalid model response.", error=True)
                 break
 
             action = step_data.get("action", "retrieve")
@@ -197,6 +221,16 @@ class InvestigationOrchestrator:
             tool_arguments = step_data.get("tool_arguments") or {}
             justification = step_data.get("justification", "")
             thought = step_data.get("thought", "")
+
+            ready, _ = self.policy.finish_requirements(state, question)
+            if ready and state.findings and step_data.get("can_answer_now") is True and action != "finish":
+                state.status = "completed"
+                state.stop_reason = "Verified findings answer the question"
+                break
+
+            if answer_only and (action != "finish" or tool_name not in (None, "", "null")):
+                self._stop(state, reason)
+                break
 
             # Validate action/tool contract BEFORE executing anything.
             is_valid, validation_err = self.policy.validate_action(
@@ -209,8 +243,7 @@ class InvestigationOrchestrator:
             if not is_valid:
                 state.open_questions.append(f"Action skipped: {validation_err}")
                 iteration_history.append(
-                    f"Warning: {validation_err}. "
-                    "Choose a different action or valid tool arguments."
+                    f"Warning: {validation_err}. " "Choose a different action or valid tool arguments."
                 )
                 self._emit_step(
                     state,
@@ -221,24 +254,24 @@ class InvestigationOrchestrator:
                 )
                 continue
 
-            # A finish/final flag is not allowed to bypass the investigation
-            # coverage requirements. This is checked again after tool execution
-            # so a final read can contribute evidence before the decision.
-            if action == "finish" and not any(e.verified for e in state.evidence):
-                msg = (
-                    "Finish rejected: no verified evidence exists yet. "
-                    "Inspect at least one source before finishing."
-                )
-                state.open_questions.append(msg)
-                iteration_history.append(msg)
-                self._emit_step(
-                    state,
-                    thought=thought,
-                    action=action,
-                    tool=tool_name,
-                    arguments=tool_arguments,
-                )
-                continue
+            over_target = len(state.tools_used) >= self.policy.soft_budget(question)
+            if ready and over_target and state.stalled_steps >= 4 and tool_name not in (None, "", "null"):
+                self._stop(state, "Additional exploration produced no new supported findings.")
+                break
+            if (ready or over_target) and tool_name and tool_name != "null":
+                gap = " ".join(str(step_data.get("missing_information") or "").casefold().split())
+                if not gap and tool_name == "read_file" and not over_target:
+                    # A targeted read verifies an earlier search hit. Never force
+                    # synthesis from a preview just because another file was read.
+                    gap = f"verify {tool_arguments.get('path')}:{tool_arguments.get('start_line')}"
+                if not gap or (over_target and gap in pursued_gaps and state.stalled_steps > 1):
+                    msg = (
+                        "Finish or name the unresolved fact in missing_information. Change strategy if stuck."
+                    )
+                    iteration_history.append(msg)
+                    state.open_questions.append(msg)
+                    continue
+                pursued_gaps.add(gap)
 
             # Tool execution happens before accepting a new finding so findings
             # can be tied to evidence actually produced by this step.
@@ -260,16 +293,14 @@ class InvestigationOrchestrator:
                     t_start = time.time()
                     try:
                         raw_result = self.tool_executor.execute(tool_name, tool_arguments)
-                        tool_result = (
-                            raw_result
-                            if isinstance(raw_result, dict)
-                            else {"result": raw_result}
-                        )
+                        tool_result = raw_result if isinstance(raw_result, dict) else {"result": raw_result}
                     except Exception as exc:
                         tool_result = {"error": str(exc)}
                     t_duration = round(time.time() - t_start, 3)
                     state.total_execution_time_sec += t_duration
 
+                    if tool_name == "read_file" and tool_result.get("content"):
+                        tool_result = self._source_window(tool_result, tool_arguments, question)
                     execution_error = self._tool_execution_error(tool_result)
                     summary = (
                         f"Executed {tool_name} in {t_duration}s"
@@ -287,9 +318,7 @@ class InvestigationOrchestrator:
                     )
 
                     if execution_error:
-                        state.open_questions.append(
-                            f"Tool '{tool_name}' failed: {execution_error}"
-                        )
+                        state.open_questions.append(f"Tool '{tool_name}' failed: {execution_error}")
                     else:
                         new_evidence_id = self._record_verified_evidence(
                             state,
@@ -298,21 +327,39 @@ class InvestigationOrchestrator:
                             tool_result,
                         )
 
+                    if new_evidence_id:
+                        item = state.evidence[-1]
+                        hits = self._hits(tool_result)
+                        # After coverage and the soft target, browsing more files
+                        # alone no longer extends the investigation.
+                        if not (ready and over_target) and (
+                            self._is_progress(state, item) or hits - seen_hits
+                        ):
+                            state.stalled_steps = 0
+                        seen_hits.update(hits)
+
                     iteration_history.append(
                         f"Iteration {state.iteration_count} Action: {action}\n"
                         f"Tool: {tool_name}\n"
                         f"Arguments: {json.dumps(tool_arguments, default=str)}\n"
                         f"Result:\n"
-                        f"{json.dumps(tool_result, indent=2, default=str)[:6000]}"
+                        f"{self._format_observation(tool_result)}"
                     )
 
             # Now that tool execution/evidence creation has happened, accept a
             # finding only when it can be anchored to verified evidence.
+            previous_findings = len(state.findings)
             self._accept_finding(
                 state,
                 step_data.get("new_finding"),
                 new_evidence_id=new_evidence_id,
             )
+
+            if len(state.findings) > previous_findings:
+                used = set(state.findings[-1].evidence_ids)
+                previous_ids = {eid for f in state.findings[:-1] for eid in f.evidence_ids}
+                if used - previous_ids:
+                    state.stalled_steps = 0
 
             # Hypotheses are allowed to exist before verification; their status
             # remains whatever the model requested until evidence supports it.
@@ -326,10 +373,18 @@ class InvestigationOrchestrator:
                 arguments=tool_arguments,
             )
 
-            if step_data.get("is_final") or action == "finish":
-                can_finish, finish_reason = self.policy.finish_requirements(
-                    state, question
-                )
+            can_finish, finish_reason = self.policy.finish_requirements(state, question)
+            if can_finish and not ready:
+                state.stalled_steps = 0
+            location = self.policy.definition_location(state)
+            if location and can_finish:
+                claim, eid = location
+                state.add_finding(claim, [eid])
+                state.status = "completed"
+                state.stop_reason = "Exact definition located"
+                break
+
+            if action == "finish" or (step_data.get("is_final") and tool_name in (None, "", "null")):
                 if not can_finish:
                     msg = f"Finish rejected: {finish_reason}"
                     state.open_questions.append(msg)
@@ -338,27 +393,226 @@ class InvestigationOrchestrator:
                     # available as context for the next LLM decision.
                     continue
 
+                answer = step_data.get("final_response")
+                if (
+                    not isinstance(answer, dict)
+                    or not isinstance(answer.get("conclusion"), str)
+                    or not answer["conclusion"].strip()
+                ):
+                    if answer_only:
+                        self._stop(state, reason)
+                        break
+                    iteration_history.append(
+                        "Provide a final_response with a supported conclusion and citations."
+                    )
+                    continue
+                unsupported = self.policy.unverified_citation(state, answer)
+                if unsupported:
+                    msg = f"Unverified citation {unsupported}. Read those lines or cite only the verified ranges."
+                    iteration_history.append(msg)
+                    state.open_questions.append(msg)
+                    if answer_only:
+                        self._stop(state, reason)
+                        break
+                    continue
+                fallback = self._synthesize_fallback_answer(state)
+                for field in ("evidence", "investigation", "uncertainty"):
+                    if not answer.get(field):
+                        answer[field] = fallback[field]
                 state.status = "completed"
-                final_answer = step_data.get("final_response")
+                state.stop_reason = "Verified answer"
+                final_answer = answer
                 break
 
-        # ------------------------------------------------------------------
-        # Fallback is deliberately status-aware and never claims success after
-        # an error/budget stop.
-        # ------------------------------------------------------------------
+        return self._result(state, start_time, final_answer)
+
+    def _result(self, state, start_time, final_answer):
         if not final_answer:
             final_answer = self._synthesize_fallback_answer(state)
 
         total_duration = round(time.time() - start_time, 2)
 
         return {
-            "question": question,
+            "question": state.goal,
             "repository": str(self.repo_path),
             "status": state.status,
+            "stop_reason": state.stop_reason,
             "duration_seconds": total_duration,
             "final_answer": final_answer,
             "state": state.model_dump(),
         }
+
+    @staticmethod
+    def _source_window(result, arguments, question):
+        """Record exactly the source lines that will fit in the next prompt."""
+        lines = result["content"].splitlines()
+        first = result.get("start_line") or arguments.get("start_line") or 1
+        offset = 0
+        if len(lines) > 100 and not arguments.get("start_line") and not arguments.get("end_line"):
+            terms = set(SearchQuery.parse(question).terms)
+            # For unspecific whole-file reads choose a compact region rich in
+            # query terms. Explicit user/model ranges always keep their start.
+            weights = [len(terms.intersection(tokens(line))) for line in lines]
+            best = max(range(len(lines)), key=lambda i: sum(weights[i : i + 18]))
+            offset = max(0, best - 20)
+        start = first + offset
+        window = []
+        remaining = 6000
+        for line in lines[offset : offset + 100]:
+            if len(line) + 10 > remaining:
+                break
+            window.append(line)
+            remaining -= len(line) + 10
+        if not window:
+            return {"error": "Line exceeds the source window. Search for a smaller relevant section."}
+        return {
+            "path": arguments["path"],
+            "start_line": start,
+            "end_line": start + len(window) - 1,
+            "total_lines": result.get("total_lines"),
+            "content": "\n".join(window),
+            "truncated": len(window) < len(lines),
+        }
+
+    @staticmethod
+    def _format_observation(result):
+        if "truncated" in result and "content" in result and "start_line" in result:
+            header = f"{result['path']}:{result['start_line']}-{result['end_line']}"
+            if result["truncated"]:
+                header += " (excerpt only, specify start_line and end_line to inspect another range)"
+            return (
+                header
+                + "\n"
+                + "\n".join(
+                    f"{i}: {line}"
+                    for i, line in enumerate(result["content"].splitlines(), result["start_line"])
+                )
+            )
+        return json.dumps(result, indent=2, default=str)[:6000]
+
+    def _literal_fallback(self, question, initial):
+        """Use one budgeted literal search for an unlocated identifier or a usage check."""
+        if initial.get("search_type") != "hybrid_retrieval":
+            return None
+        plan = SearchQuery.parse(question)
+        if len(plan.identifiers) != 1:
+            return None
+        name = plan.identifiers[0]
+        kind = self.policy.question_type(question)
+        if kind == "existence":
+            return name
+        if any(
+            (hit.get("symbol_name") or "").casefold() == name.casefold()
+            for hit in initial.get("candidates", [])
+        ):
+            return None
+        if kind == "lookup" or "_" in name or (len(plan.terms) <= 4 and re.search("[a-z][A-Z]", name)):
+            return name
+        return None
+
+    @staticmethod
+    def _hits(result):
+        return {
+            (c.get("file_path"), c.get("symbol_name"), c.get("start_line"))
+            for c in (result.get("candidates") or [])
+            if isinstance(c, dict)
+        }
+
+    @staticmethod
+    def _is_progress(state, item):
+        """Compare observations, not tool names. Repeated search results and
+        mostly overlapping source ranges do not reset the stall counter.
+        Retrieval candidates are separately compared against seen_hits.
+        """
+        previous = state.current_evidence[:-1]
+        if item.type == EvidenceType.SEARCH:
+            return item.exhaustive and not any(
+                e.type == item.type and e.content_snippet == item.content_snippet and e.scope == item.scope
+                for e in previous
+            )
+        if item.type == EvidenceType.RAG:
+            return False
+        if item.type == EvidenceType.SOURCE:
+            for old in previous:
+                if old.type != item.type or old.path != item.path:
+                    continue
+                start, end = item.start_line, item.end_line
+                overlap = min(end, old.end_line) - max(start, old.start_line) + 1
+                if overlap >= 0.85 * (end - start + 1):
+                    return False
+            return True
+        return not any(
+            e.type == item.type
+            and e.content_snippet == item.content_snippet
+            and e.test_identifier == item.test_identifier
+            for e in previous
+        )
+
+    def _stop(self, state, reason, error=False):
+        state.stop_reason = reason
+        state.open_questions.append(reason)
+        enough, missing = self.policy.finish_requirements(state, state.goal)
+        if not enough:
+            state.open_questions.append(missing)
+        useful = any(
+            e.verified and (e.type != EvidenceType.SEARCH or e.exhaustive) for e in state.current_evidence
+        )
+        state.status = "partial" if useful else ("error" if error else "inconclusive")
+
+    def _inspect_candidate(self, state, result):
+        """On outage, allow one bounded read for an exact symbol lookup."""
+        if (
+            self.policy.question_type(state.goal) not in ("general", "lookup")
+            or self.policy.check_limits(state)[0]
+        ):
+            return
+        for candidate in result.get("candidates", []) or []:
+            if not isinstance(candidate, dict):
+                continue
+            symbol = candidate.get("symbol_name")
+            if not symbol or not re.search(r"\b" + re.escape(symbol) + r"\b", state.goal):
+                continue
+            start = candidate.get("start_line") or 1
+            args = {
+                "path": candidate.get("file_path"),
+                "start_line": start,
+                "end_line": min(start + 59, candidate.get("end_line") or start + 59),
+            }
+            if self._preflight_tool_call("read_file", args, state):
+                return
+            state.tools_used.append(
+                ToolCallRecord(
+                    iteration=state.iteration_count,
+                    tool_name="read_file",
+                    arguments=args,
+                    result_summary="Provider fallback",
+                    timestamp=time.time(),
+                )
+            )
+            try:
+                result = self.tool_executor.execute("read_file", args)
+            except Exception:
+                return
+            if self._tool_execution_error(result):
+                return
+            eid = self._record_verified_evidence(state, "read_file", args, result)
+            content = result.get("content", "").strip()
+            if eid and re.search(
+                r"(?m)^\s*(?:async\s+)?(?:def|function|class)\s+" + re.escape(symbol) + r"\b", content
+            ):
+                state.add_finding(f"{args['path']}:{start}\n{content}", [eid])
+                if (
+                    re.fullmatch(
+                        r"(?:What does |Where is )" + re.escape(symbol) + r"(?: do| defined)?\??",
+                        state.goal,
+                        re.I,
+                    )
+                    and candidate.get("end_line")
+                    and candidate["end_line"] <= state.evidence[-1].end_line
+                ):
+                    state.status = "completed"
+                    state.stop_reason = "Exact symbol source recovered during provider outage"
+            return
 
     def _call_llm_with_retry(self, system_prompt: str, user_prompt: str) -> Dict[str, Any]:
         """Retry transient provider failures without replaying repository tools."""
@@ -401,6 +655,8 @@ class InvestigationOrchestrator:
         if error:
             return str(error)
 
+        if result.get("status") in ("ERROR", "TIMEOUT"):
+            return result["status"]
         if result.get("ok") is False:
             return str(result.get("message") or result.get("status") or "tool returned ok=false")
 
@@ -433,11 +689,7 @@ class InvestigationOrchestrator:
 
         # Give the model concrete alternatives instead of allowing it to loop
         # on a hallucinated filename such as repopilot/agent/search.py.
-        known_paths = [
-            e.path.replace("\\", "/")
-            for e in state.evidence
-            if e.path
-        ]
+        known_paths = [e.path.replace("\\", "/") for e in state.evidence if e.path]
         repo_candidates = []
         try:
             repo_candidates = [
@@ -469,10 +721,9 @@ class InvestigationOrchestrator:
             return state.add_evidence(
                 evidence_type=EvidenceType.SEARCH,
                 content_snippet=json.dumps(
-                    tool_result.get("matches", []),
-                    indent=2,
+                    tool_result.get("matches", [])[:20],
                     default=str,
-                )[:12000],
+                ),
                 query=tool_result.get(
                     "query",
                     tool_arguments.get("query"),
@@ -481,7 +732,7 @@ class InvestigationOrchestrator:
                     "scope",
                     tool_arguments.get("path") or ".",
                 ),
-                match_count=tool_result.get("match_count", 0),
+                match_count=tool_result.get("match_count"),
                 exhaustive=tool_result.get("exhaustive", False),
                 verified=True,
             )
@@ -489,34 +740,23 @@ class InvestigationOrchestrator:
         if tool_name == "search_code":
             query = str(tool_arguments.get("query", "")).strip()
 
-            candidates = tool_result.get("candidates") or []
+            return state.add_evidence(EvidenceType.RAG, query=query, verified=False)
 
-            return state.add_evidence(
-                evidence_type=EvidenceType.SEARCH,
-                content_snippet=json.dumps(
-                    candidates,
-                    indent=2,
-                    default=str,
-                )[:12000],
-                query=query,
-                scope=tool_result.get("scope", "repository"),
-                match_count=tool_result.get(
-                    "total_matches",
-                    tool_result.get("count", len(candidates)),
-                ),
-                verified=True,
-            )
         if tool_name == "read_file":
-            path = tool_arguments.get("path")
+            content = str(tool_result.get("content") or "")
+            if not content.strip():
+                return None
+            path = posixpath.normpath(tool_arguments["path"].replace("\\", "/"))
+            start = tool_result.get("start_line") or tool_arguments.get("start_line") or 1
             if path and path not in state.files_examined:
                 state.files_examined.append(path)
 
             return state.add_evidence(
                 evidence_type=EvidenceType.SOURCE,
                 path=path,
-                start_line=tool_arguments.get("start_line", 1),
-                end_line=tool_arguments.get("end_line"),
-                content_snippet=str(tool_result.get("content", ""))[:12000],
+                start_line=start,
+                end_line=tool_result.get("end_line") or start + len(content.splitlines()) - 1,
+                content_snippet=content[:12000],
                 verified=True,
             )
 
@@ -529,8 +769,7 @@ class InvestigationOrchestrator:
                 evidence_type=EvidenceType.TEST,
                 test_identifier=test_id,
                 content_snippet=(
-                    f"Exit: {tool_result.get('exit_code')}, "
-                    f"Status: {tool_result.get('status')}"
+                    f"Exit: {tool_result.get('exit_code')}, " f"Status: {tool_result.get('status')}"
                 ),
                 verified=True,
             )
@@ -556,16 +795,33 @@ class InvestigationOrchestrator:
         new_evidence_id: Optional[str] = None,
     ) -> None:
         """Accept only evidence-backed findings."""
-        if not isinstance(finding, dict) or not finding.get("claim"):
+        if (
+            not isinstance(finding, dict)
+            or not isinstance(finding.get("claim"), str)
+            or not finding["claim"].strip()
+        ):
             return
 
         requested_ids = finding.get("evidence_ids") or []
-        verified_ids = {e.id for e in state.evidence if e.verified}
-
-        # A finding created from the current successful source/test/git call can
-        # be linked automatically to that newly-created evidence.
-        if not requested_ids and new_evidence_id:
-            requested_ids = [new_evidence_id]
+        if not isinstance(requested_ids, list) or not all(isinstance(i, str) for i in requested_ids):
+            return
+        verified_ids = {e.id for e in state.current_evidence if e.verified}
+        if new_evidence_id in verified_ids:
+            current = state.evidence[-1]
+            # A candidate may be rebound only to a read covering its exact span.
+            aliases = {
+                e.id
+                for e in state.current_evidence
+                if e.type == EvidenceType.RAG
+                and current.type == EvidenceType.SOURCE
+                and e.path == current.path
+                and e.start_line
+                and e.end_line
+                and current.start_line <= e.start_line <= e.end_line <= current.end_line
+            }
+            requested_ids = [new_evidence_id if i in aliases else i for i in requested_ids] or [
+                new_evidence_id
+            ]
 
         if not requested_ids or not set(requested_ids).issubset(verified_ids):
             state.open_questions.append(
@@ -573,6 +829,8 @@ class InvestigationOrchestrator:
             )
             return
 
+        if any(f.claim == finding["claim"] for f in state.findings):
+            return
         state.add_finding(
             claim=finding["claim"],
             evidence_ids=list(requested_ids),
@@ -594,12 +852,9 @@ class InvestigationOrchestrator:
         contradicting = update.get("contradicting") or []
 
         # Only verified evidence can support a SUPPORTED hypothesis.
-        verified_ids = {
-            e.id
-            for e in state.evidence
-            if e.verified
-        }
+        verified_ids = {e.id for e in state.current_evidence if e.verified}
 
+        contradicting = [eid for eid in contradicting if eid in verified_ids]
         if status == HypothesisStatus.SUPPORTED:
             if not supporting:
                 status = HypothesisStatus.OPEN
@@ -637,6 +892,9 @@ class InvestigationOrchestrator:
                 "tool": tool,
                 "arguments": arguments,
                 "status": state.status,
+                "stalled_steps": state.stalled_steps,
+                "tools_used": len(state.tools_used),
+                "soft_budget": self.policy.soft_budget(state.goal),
             }
         )
 
@@ -647,10 +905,7 @@ class InvestigationOrchestrator:
         conversation_history: Optional[list[dict]] = None,
     ) -> str:
         recent_history = "\n---\n".join(history[-4:]) if history else "No actions taken yet."
-        findings_summary = [
-            f"- {f.claim} (evidence: {f.evidence_ids})"
-            for f in state.findings
-        ]
+        findings_summary = [f"- {f.claim} (evidence: {f.evidence_ids})" for f in state.findings]
         hypo_summary = [
             f"- [{h.status.value}] {h.description} "
             f"(supp: {h.supporting_evidence}, cont: {h.contradicting_evidence})"
@@ -658,47 +913,37 @@ class InvestigationOrchestrator:
         ]
         verified_ev = [
             f"- {e.id} ({e.type.value}): "
-            f"{e.path or e.commit or e.test_identifier}"
-            for e in state.evidence
+            f"{e.path or e.commit or e.test_identifier or e.query} {e.start_line or ''}-{e.end_line or ''}"
+            for e in state.current_evidence
             if e.verified
         ]
 
-        required_categories = self.policy.required_trace_categories(state.goal)
-        covered_categories = self.policy.evidence_categories(state)
-        missing_categories = sorted(required_categories - covered_categories)
-        source_count = sum(
-            1
-            for e in state.evidence
-            if e.verified and e.type.value == "SOURCE"
-        )
-        minimum_sources = (
-            3
-            if (
-                len(required_categories) >= 2
-                and any(
-                    token in state.goal.lower()
-                    for token in ("trace", "flow", "call path", "execution path", "from")
-                )
+        ready, guidance = self.policy.finish_requirements(state, state.goal)
+        budget = self.policy.soft_budget(state.goal)
+        steering = ""
+        if state.stalled_steps >= 3:
+            steering = "Change strategy now. Do not rephrase searches or reread covered lines."
+        if len(state.tools_used) >= budget:
+            steering += " Soft budget reached. Name a concrete missing_information for any further tool."
+        if ready and len(state.tools_used) >= budget and state.stalled_steps >= 4:
+            steering = "No new supported findings. Return finish with the verified answer and remaining uncertainty now."
+        elif ready:
+            steering += (
+                " Finish now unless a specific missing_information could materially change the answer."
             )
-            else 1
-        )
 
         prior_context = ""
         if conversation_history:
             turns = []
             for turn in conversation_history[-3:]:
                 q = turn.get("question", "")
-                ans = turn.get("answer") or turn.get("result", {}).get(
-                    "final_answer", {}
-                ).get("conclusion", "")
+                ans = turn.get("answer") or turn.get("result", {}).get("final_answer", {}).get(
+                    "conclusion", ""
+                )
                 if q:
                     turns.append(f"User: {q}\nRepoPilot Conclusion: {ans}")
             if turns:
-                prior_context = (
-                    "Prior Conversational Context:\n"
-                    + "\n---\n".join(turns)
-                    + "\n\n"
-                )
+                prior_context = "Prior Conversational Context:\n" + "\n---\n".join(turns) + "\n\n"
 
         return f"""{prior_context}User Engineering Question:
 "{state.goal}"
@@ -719,44 +964,23 @@ Hypotheses:
 Recent Observations & Tool Outputs:
 {recent_history}
 
-TRACE COVERAGE REQUIREMENTS:
-- Explicit layers requested by the user: {sorted(required_categories) if required_categories else "none"}
-- Layers already verified: {sorted(covered_categories) if covered_categories else "none"}
-- Missing layers: {missing_categories if missing_categories else "none"}
-- Verified source files: {source_count}
-- Minimum source files before finish: {minimum_sources}
-
-IMPORTANT TOOL RULES:
-1. The initial search_code retrieval has already been performed.
-2. Do not repeat the exact same search_code query.
-    You MAY issue a refined search_code query when:
-    - the initial candidates do not answer the question,
-    - you need a specific symbol/function/class,
-    - you need to distinguish production code from tests,
-    - or you need broader evidence for an existence/absence question.
-3. For a trace question, prioritize files matching the requested start and end layers (for example CLI and storage), then inspect the intermediate call path.
-4. Do not waste iterations listing directories when the required file path is already known from search_code.
-5. read_file requires a non-empty relative repository path in tool_arguments.path.
-6. Do not invent a file path. Use a path returned by search_code/list_files or a path already established by verified evidence.
-7. A candidate RAG result is NOT verified evidence until read_file (or another source tool) succeeds.
-8. Propose hypotheses before verification, but only claim a finding when it is backed by verified evidence.
-9. Do NOT finish or set is_final=true until every explicit required layer is verified and the minimum source count is satisfied.
-10. If the required storage layer is missing, you must inspect a concrete file under repopilot/storage/ (or the actual storage implementation path established by evidence) before finishing.
-
-For existence/absence questions such as
-"does the code include X?":
-
-- search_code is a relevance/RAG search and cannot prove absence.
-- Use search_text for exhaustive repository/source-tree searches.
-- Do not finish an absence investigation until an exhaustive search
-  has verified the relevant scope.
-- A file inspection alone cannot prove that a feature is absent from
-  the repository.
+Investigation goal: {self.policy.question_type(state.goal)}
+Evidence gate: {guidance}
+Tools used: {len(state.tools_used)} (soft target {budget}, hard limit {self.policy.max_tool_calls}).
+{steering}
+Initial search_code already ran. Read the relevant candidate before citing it.
+Use search_text for existence checks. A zero result establishes literal absence only.
+Prior turns are context only. Verify this answer using current observations.
+Verify the behavior requested, not just the declaration or caller. For a behavior across
+a boundary (background worker, process, API), follow the operation to the receiving
+side. Verify what is actually affected. Cite only ranges in Verified Evidence.
+Finish as soon as the required facts are supported. Skip optional background.
 
 Select the next action (retrieve | read | inspect_git | run_test | run_command | formulate_hypothesis | verify_hypothesis | finish) and return your decision JSON.
 """
 
     def _synthesize_fallback_answer(self, state: InvestigationState) -> Dict[str, Any]:
+        query_terms = set(SearchQuery.parse(state.goal).terms)
         findings_text = (
             "\n".join(f"- {f.claim}" for f in state.findings)
             if state.findings
@@ -764,53 +988,41 @@ Select the next action (retrieve | read | inspect_git | run_test | run_command |
         )
 
         evidence_lines = []
-        for e in state.evidence:
+        for e in state.current_evidence:
             if not e.verified:
                 continue
 
             if e.type == EvidenceType.SEARCH:
                 evidence_lines.append(
-                    f"- SEARCH query={e.query!r}, "
-                    f"scope={e.scope!r}, "
-                    f"matches={e.match_count}"
+                    f"- SEARCH query={e.query!r}, " f"scope={e.scope!r}, " f"matches={e.match_count}"
                 )
+            elif e.type == EvidenceType.SOURCE:
+                lines = (e.content_snippet or "").splitlines()
+                # Quote the best matching window instead of the first 500 bytes
+                # of a class, which often contain only unrelated declarations.
+                if lines:
+                    best = max(
+                        range(len(lines)), key=lambda i: len(query_terms.intersection(tokens(lines[i])))
+                    )
+                    start = max(0, best - 1)
+                    window = lines[start : start + 6]
+                    line = (e.start_line or 1) + start
+                    excerpt = "\n".join(window)[:600]
+                    evidence_lines.append(f"- {e.id} {e.path}:{line}-{line + len(window) - 1}\n{excerpt}")
             else:
                 evidence_lines.append(
-                    f"- {e.path or ''}:"
-                    f"{e.start_line or ''}-{e.end_line or ''}"
+                    f"- {e.id} {e.test_identifier or e.commit or e.type.value}: {e.content_snippet}"
                 )
 
         evidence_text = "\n".join(evidence_lines)
-
-        uncertainty_text = (
-            "None."
-            if not state.open_questions
-            else "; ".join(state.open_questions)
-        )
-
-        verified_paths = [
-            e.path for e in state.evidence
-            if e.verified and e.path
-        ]
-        verified_paths = list(dict.fromkeys(verified_paths))
-
-        if state.status == "completed":
-            if state.findings:
-                conclusion = (
-                    f"Investigation of '{state.goal}' completed from verified repository evidence.\n"
-                    f"{findings_text}"
-                )
-            else:
-                conclusion = (
-                    f"Investigation of '{state.goal}' completed from verified repository evidence.\n"
-                    "The final LLM synthesis was unavailable, so RepoPilot is returning the verified files "
-                    "that cover the requested trace: " + ", ".join(verified_paths) + "."
-                )
-        else:
+        uncertainty_text = "\n".join(dict.fromkeys(state.open_questions)) or "None."
+        conclusion = findings_text if state.findings else "No conclusive answer. See the observations below."
+        if state.status == "partial" and not state.findings:
             conclusion = (
-                f"Investigation of '{state.goal}' did not complete successfully "
-                f"(status: {state.status}).\n{findings_text}"
+                "The available evidence is incomplete. Verified observations:\n" + evidence_text[:1200]
             )
+        if state.status != "completed":
+            conclusion = f"{state.status.capitalize()} investigation. {conclusion}"
 
         return {
             "conclusion": conclusion,

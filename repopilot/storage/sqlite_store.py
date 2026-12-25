@@ -13,6 +13,7 @@ from rank_bm25 import BM25Okapi
 
 from repopilot.parsing.models import CodeSymbol, CodeChunk, SymbolType
 from repopilot.storage.base import BaseCodeStore
+from repopilot.query import SearchQuery, tokens
 
 
 class SQLiteCodeStore(BaseCodeStore):
@@ -174,35 +175,41 @@ class SQLiteCodeStore(BaseCodeStore):
         if not rows:
             return []
 
-        # Tokenize content for BM25
-        corpus = [r["content"].lower().split() for r in rows]
-        tokenized_query = query.lower().split()
-        if not tokenized_query or not corpus:
+        plan = SearchQuery.parse(query)
+        if not plan.terms or limit <= 0:
             return []
+        corpus = [tokens(row["content"]) for row in rows]
+        scores = BM25Okapi(corpus).get_scores(plan.terms) if any(corpus) else np.zeros(len(rows))
+        terms = set(plan.terms)
+        identifiers = {i.casefold() for i in plan.identifiers}
+        # A package name in a prose question contributes little when it
+        # prefixes most paths. Preserve it for exact symbol lookups.
+        if len(terms) > 1:
+            for name in plan.identifiers:
+                prefix = name.casefold() + "/"
+                if sum(row["file_path"].casefold().startswith(prefix) for row in rows) > len(rows) / 2:
+                    identifiers.discard(name.casefold())
+                    terms.difference_update(tokens(name))
+        ranked = []
+        for row, body, score in zip(rows, corpus, scores):
+            name = (row["symbol_name"] or "").casefold()
+            symbol_terms = set(tokens(row["symbol_name"] or ""))
+            path_terms = set(tokens(row["file_path"]))
+            matches = terms.intersection(body)
+            # Do not pad short result sets with unrelated zero-score rows.
+            if not matches and not terms.intersection(symbol_terms | path_terms):
+                continue
+            weight = max(0, score) + 2 * len(matches)
+            weight += 6 * len(terms & symbol_terms) + 3 * len(terms & path_terms)
+            weight += 20 * len(identifiers.intersection(body))
+            if "config" in terms and "config" in path_terms:
+                weight += 8 + 2 * len(matches)
+            if "default" in terms and "default" in matches:
+                weight += 5
+            ranked.append((name in identifiers, weight, row))
 
-        try:
-            bm25 = BM25Okapi(corpus)
-            scores = bm25.get_scores(tokenized_query)
-        except Exception:
-            scores = np.zeros(len(rows))
-
-        # Boost if query matches symbol_name or file_path exactly
-        query_lower = query.lower().strip()
-        for idx, r in enumerate(rows):
-            sym_name = (r["symbol_name"] or "").lower()
-            if query_lower in sym_name:
-                scores[idx] += 10.0
-            if query_lower in r["file_path"].lower():
-                scores[idx] += 5.0
-
-        top_indices = np.argsort(scores)[::-1][:limit]
-        results = []
-        for idx in top_indices:
-            if scores[idx] <= 0 and len(results) >= 3:
-                break
-            r = rows[idx]
-            results.append(self._row_to_chunk(r))
-        return results
+        ranked.sort(key=lambda entry: entry[:2], reverse=True)
+        return [self._row_to_chunk(row) for _, _, row in ranked[:limit]]
 
     def search_vector(
         self,
@@ -239,6 +246,8 @@ class SQLiteCodeStore(BaseCodeStore):
             blob = r["embedding_blob"]
             if blob:
                 emb = np.frombuffer(blob, dtype=np.float32)
+                if emb.shape != q_vec.shape:
+                    continue
                 e_norm = np.linalg.norm(emb)
                 if e_norm > 0:
                     sim = float(np.dot(q_vec, emb / e_norm))
